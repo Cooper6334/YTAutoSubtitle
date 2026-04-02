@@ -1,0 +1,44 @@
+# Environment
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Packaging / build
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Whisper model cache
+models/
+*.bin
+
+# Media files (input/output)
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.mp3
+*.wav
+*.m4a
+
+# Subtitle working files
+*.srt.bak
+*.srt.tmp
+
+# Test output
+tests/output/
+tests/fixtures/*.srt
+
+# IDE
+.vscode/
+.idea/
