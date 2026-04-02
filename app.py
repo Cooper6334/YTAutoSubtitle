@@ -148,7 +148,7 @@ def _format_ai_notes(issues: list) -> str:
 
 # ── Shared transcription logic ────────────────────────────────────────────────
 
-def _run_transcribe(audio_path: str, language: str, model: str, log_fn) -> list[dict]:
+def _run_transcribe(audio_path: str, language: str, model: str, log_fn, hotwords: str = "") -> list[dict]:
     """Run faster-whisper with per-segment progress. Returns entries list."""
     from faster_whisper import WhisperModel
 
@@ -159,8 +159,10 @@ def _run_transcribe(audio_path: str, language: str, model: str, log_fn) -> list[
     except ImportError:
         pass
 
-    log_fn(f"載入模型：{model}（{device}）")
-    wm = WhisperModel(model, device=device, compute_type="int8")
+    high_quality = (model == "large-v3")
+    compute_type = "float16" if (high_quality and device == "cuda") else "int8"
+    log_fn(f"載入模型：{model}（{device} / {compute_type}）")
+    wm = WhisperModel(model, device=device, compute_type=compute_type)
 
     log_fn("分析音訊...")
     segments, info = wm.transcribe(
@@ -169,6 +171,10 @@ def _run_transcribe(audio_path: str, language: str, model: str, log_fn) -> list[
         initial_prompt=_LANG_PROMPTS.get(language, ""),
         word_timestamps=False,
         vad_filter=True,
+        beam_size=10 if high_quality else 5,
+        patience=2.0 if high_quality else 1.0,
+        repetition_penalty=1.2 if high_quality else 1.1,
+        hotwords=hotwords if hotwords else None,
     )
 
     duration = info.duration
@@ -188,6 +194,7 @@ def _run_transcribe(audio_path: str, language: str, model: str, log_fn) -> list[
         pct = int(seg.end / duration * 100) if duration > 0 else 0
         log_fn(f"[{pct:3d}%] {content[:60]}")
 
+    subs = _split_long_subtitles(subs)
     return [
         {
             "index": s.index,
@@ -203,6 +210,31 @@ def _run_transcribe(audio_path: str, language: str, model: str, log_fn) -> list[
     ]
 
 
+_MAX_SUBTITLE_CHARS = 50
+
+
+def _split_long_subtitles(subs: list, max_chars: int = _MAX_SUBTITLE_CHARS) -> list:
+    """Split any subtitle longer than max_chars into proportionally timed pieces."""
+    result = []
+    for sub in subs:
+        text = sub.content
+        if len(text) <= max_chars:
+            result.append(sub)
+            continue
+        pieces = [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
+        duration = (sub.end - sub.start) / len(pieces)
+        for j, piece in enumerate(pieces):
+            result.append(srtlib.Subtitle(
+                index=0,
+                start=sub.start + duration * j,
+                end=sub.start + duration * (j + 1),
+                content=piece.strip(),
+            ))
+    for i, sub in enumerate(result, start=1):
+        sub.index = i
+    return result
+
+
 # ── Workers ───────────────────────────────────────────────────────────────────
 
 class TranscribeWorker(QThread):
@@ -210,33 +242,30 @@ class TranscribeWorker(QThread):
     error = Signal(str)
     log = Signal(str)
 
-    def __init__(self, audio_path: str, language: str = "ja", model: str = "large-v3"):
+    def __init__(self, audio_path: str, language: str = "ja", model: str = "large-v3", hotwords: str = ""):
         super().__init__()
         self.audio_path = audio_path
         self.language = language
         self.model = model
+        self.hotwords = hotwords
 
     def run(self):
         try:
-            entries = _run_transcribe(self.audio_path, self.language, self.model, self.log.emit)
+            entries = _run_transcribe(self.audio_path, self.language, self.model, self.log.emit, self.hotwords)
             self.finished.emit(entries)
         except Exception as e:
             self.error.emit(str(e))
 
 
-class DownloadTranscribeWorker(QThread):
-    finished = Signal(list)
+class DownloadWorker(QThread):
+    """Download only — no transcription."""
+    finished = Signal(str, str)  # video_path, project_dir
     error = Signal(str)
     log = Signal(str)
 
-    project_dir: str = ""
-    video_path: str = ""
-
-    def __init__(self, url: str, language: str = "ja", model: str = "large-v3"):
+    def __init__(self, url: str):
         super().__init__()
-        self.url = url
-        self.language = language
-        self.model = model
+        self._url = url
 
     def run(self):
         try:
@@ -245,15 +274,11 @@ class DownloadTranscribeWorker(QThread):
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             proj_dir = Path("results") / ts
             proj_dir.mkdir(parents=True, exist_ok=True)
-            self.project_dir = str(proj_dir.resolve())
 
-            self.log.emit(f"下載中：{self.url}")
-            video = download(url=self.url, output_dir=str(proj_dir), audio_only=False)
-            self.video_path = str(Path(video).resolve())
+            self.log.emit(f"下載中：{self._url}")
+            video = download(url=self._url, output_dir=str(proj_dir), audio_only=False)
             self.log.emit(f"下載完成：{Path(video).name}")
-
-            entries = _run_transcribe(self.video_path, self.language, self.model, self.log.emit)
-            self.finished.emit(entries)
+            self.finished.emit(str(Path(video).resolve()), str(proj_dir.resolve()))
         except Exception as e:
             self.error.emit(str(e))
 
@@ -298,6 +323,234 @@ class ClaudeWorker(QThread):
                 self.log.emit(f"  {raw_line[:150]}")
         proc.wait()
         self.finished.emit(proc.returncode)
+
+
+# ── ProofreadWorker ───────────────────────────────────────────────────────────
+
+class ProofreadWorker(QThread):
+    """Two-phase proofread: scan full text → correction table, then chunk-by-chunk."""
+    finished = Signal(int, str)   # rc, merged_json_path
+    log = Signal(str)
+
+    def __init__(self, entries: list, field: str):
+        super().__init__()
+        self._entries = entries
+        self._field = field
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        # Phase 1: scan full text
+        full_txt = _write_temp_txt_for_proofread(self._entries, self._field)
+        corrections_json = tempfile.mktemp(suffix=".corrections.json")
+        self.log.emit("🔍 第一階段：掃描全文建立錯字糾正表...")
+        cmd1 = [
+            "claude", "--allowedTools", "Read,Write,Bash",
+            "--output-format", "stream-json", "--verbose",
+            "-p", f'/proofread-subtitle-scan "{full_txt}" "{corrections_json}"',
+        ]
+        rc1 = self._run_claude(cmd1)
+        Path(full_txt).unlink(missing_ok=True)
+        if self._cancelled:
+            self.finished.emit(1, "")
+            return
+        if rc1 != 0:
+            self.log.emit(f"[警告] 掃描失敗 (rc={rc1})，繼續用空糾正表")
+
+        corr_count = 0
+        if Path(corrections_json).exists():
+            try:
+                corr_data = json.loads(Path(corrections_json).read_text(encoding="utf-8"))
+                corr_count = len(corr_data.get("corrections", []))
+            except Exception:
+                pass
+        self.log.emit(f"  找到 {corr_count} 個疑似錯字模式")
+
+        # Phase 2: chunk proofread
+        chunks = [self._entries[i:i + 10] for i in range(0, len(self._entries), 10)]
+        self.log.emit(f"✏️ 第二階段：分 {len(chunks)} 批校對（每批最多10筆）...")
+        all_issues: list = []
+
+        for k, chunk in enumerate(chunks, start=1):
+            if self._cancelled:
+                break
+            self.log.emit(f"  批次 {k}/{len(chunks)}...")
+            chunk_txt = _write_temp_txt_for_proofread(chunk, self._field)
+            chunk_json = tempfile.mktemp(suffix=".chunk.json")
+            cmd2 = [
+                "claude", "--allowedTools", "Read,Write,Bash",
+                "--output-format", "stream-json", "--verbose",
+                "-p", f'/proofread-subtitle "{chunk_txt}" "{corrections_json}" "{chunk_json}"',
+            ]
+            rc2 = self._run_claude(cmd2)
+            Path(chunk_txt).unlink(missing_ok=True)
+            if rc2 == 0 and Path(chunk_json).exists():
+                try:
+                    data = json.loads(Path(chunk_json).read_text(encoding="utf-8"))
+                    all_issues.extend(data.get("issues", []))
+                except Exception:
+                    pass
+                Path(chunk_json).unlink(missing_ok=True)
+
+        Path(corrections_json).unlink(missing_ok=True)
+
+        merged_json = tempfile.mktemp(suffix=".merged.json")
+        Path(merged_json).write_text(
+            json.dumps({"issues": all_issues}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.finished.emit(0, merged_json)
+
+    def _run_claude(self, cmd: list) -> int:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", cwd=str(_APP_DIR),
+        )
+        for raw_line in proc.stdout:
+            if self._cancelled:
+                proc.terminate()
+                break
+            raw_line = raw_line.rstrip()
+            if not raw_line:
+                continue
+            try:
+                event = json.loads(raw_line)
+                etype = event.get("type", "")
+                if etype == "assistant":
+                    for block in event.get("message", {}).get("content", []):
+                        if block.get("type") == "text":
+                            text = block["text"].strip()
+                            if text:
+                                self.log.emit(text[:120])
+                        elif block.get("type") == "tool_use":
+                            self.log.emit(f"[{block.get('name', '?')}]")
+                elif etype == "result" and event.get("subtype") == "error":
+                    self.log.emit(f"[錯誤] {event.get('error', '')}")
+            except json.JSONDecodeError:
+                pass
+        proc.wait()
+        return proc.returncode
+
+
+# ── TranscribeDialog ──────────────────────────────────────────────────────────
+
+class TranscribeDialog(QDialog):
+    """Configure and run speech recognition; emits transcribe_done(entries, language)."""
+    transcribe_done = Signal(list, str)
+
+    def __init__(self, video_path: str, src_lang: str = "ja",
+                 whisper_model: str = "large-v3", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("語音辨識")
+        self.setMinimumWidth(520)
+        self._video_path = video_path
+        self._worker = None
+        layout = QVBoxLayout(self)
+        _BOX_SS = "QFrame { border: 1px solid #ccc; border-radius: 4px; }"
+
+        # ── Language ──
+        lang_box = QFrame(); lang_box.setStyleSheet(_BOX_SS)
+        lang_layout = QHBoxLayout(lang_box)
+        lang_layout.addWidget(QLabel("語言："))
+        self._lang_grp = QButtonGroup(self)
+        _LANGS = [("ja", "日語"), ("zh", "中文"), ("en", "英語")]
+        for i, (code, label) in enumerate(_LANGS):
+            rb = QRadioButton(label)
+            self._lang_grp.addButton(rb, i)
+            lang_layout.addWidget(rb)
+            if code == src_lang:
+                rb.setChecked(True)
+        lang_layout.addStretch()
+        layout.addWidget(lang_box)
+
+        # ── Quality ──
+        quality_box = QFrame(); quality_box.setStyleSheet(_BOX_SS)
+        quality_layout = QHBoxLayout(quality_box)
+        quality_layout.addWidget(QLabel("品質："))
+        self._quality_grp = QButtonGroup(self)
+        rb_hi = QRadioButton("高（large-v3，準確但較慢）")
+        rb_lo = QRadioButton("低（medium，較快）")
+        self._quality_grp.addButton(rb_hi, 0)
+        self._quality_grp.addButton(rb_lo, 1)
+        (rb_hi if whisper_model == "large-v3" else rb_lo).setChecked(True)
+        quality_layout.addWidget(rb_hi)
+        quality_layout.addWidget(rb_lo)
+        quality_layout.addStretch()
+        layout.addWidget(quality_box)
+
+        # ── Hotwords ──
+        hw_box = QFrame(); hw_box.setStyleSheet(_BOX_SS)
+        hw_form = QFormLayout(hw_box)
+        hw_form.setContentsMargins(8, 6, 8, 6)
+        self._hotwords_edit = QLineEdit()
+        self._hotwords_edit.setPlaceholderText("以空格分隔，例：田中 鈴木 東京大學（提升特定詞彙辨識率）")
+        hw_form.addRow("關鍵詞提示：", self._hotwords_edit)
+        layout.addWidget(hw_box)
+
+        # ── Log ──
+        self._log_area = QTextEdit()
+        self._log_area.setReadOnly(True)
+        self._log_area.setFixedHeight(180)
+        self._log_area.setFont(QFont("Consolas", 10))
+        self._log_area.setStyleSheet("background: #1e1e1e; color: #d4d4d4;")
+        layout.addWidget(self._log_area)
+
+        # ── Buttons ──
+        btn_row = QHBoxLayout()
+        self._start_btn = QPushButton("▶ 開始語音辨識")
+        self._start_btn.setDefault(True)
+        self._start_btn.clicked.connect(self._on_start)
+        btn_row.addWidget(self._start_btn)
+        btn_row.addStretch()
+        self._close_btn = QPushButton("關閉")
+        self._close_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self._close_btn)
+        layout.addLayout(btn_row)
+
+    def _append_log(self, text: str):
+        self._log_area.append(text)
+        self._log_area.verticalScrollBar().setValue(
+            self._log_area.verticalScrollBar().maximum()
+        )
+
+    def _on_start(self):
+        self._start_btn.setEnabled(False)
+        self._log_area.clear()
+        self._append_log(f"▶ 開始辨識：{Path(self._video_path).name}")
+        worker = TranscribeWorker(
+            self._video_path,
+            language=self.language,
+            model=self.whisper_model,
+            hotwords=self.hotwords,
+        )
+        worker.finished.connect(self._on_done)
+        worker.log.connect(self._append_log)
+        worker.error.connect(lambda e: (
+            self._append_log(f"[錯誤] {e}"),
+            self._start_btn.setEnabled(True),
+        ))
+        self._worker = worker
+        worker.start()
+
+    def _on_done(self, entries: list):
+        self._append_log(f"✅ 完成，共 {len(entries)} 筆字幕")
+        self._start_btn.setEnabled(True)
+        self._close_btn.setText("完成並關閉")
+        self.transcribe_done.emit(entries, self.language)
+
+    @property
+    def language(self) -> str:
+        return ["ja", "zh", "en"][self._lang_grp.checkedId()]
+
+    @property
+    def whisper_model(self) -> str:
+        return "large-v3" if self._quality_grp.checkedId() == 0 else "medium"
+
+    @property
+    def hotwords(self) -> str:
+        return self._hotwords_edit.text().strip()
 
 
 # ── RowWidget ─────────────────────────────────────────────────────────────────
@@ -500,15 +753,6 @@ class NewProjectDialog(QDialog):
         layout.addWidget(self._srt_widget)
         self._srt_widget.hide()
 
-        # Language selector (YouTube and video only)
-        self._lang_widget = QWidget()
-        lang_form = QFormLayout(self._lang_widget)
-        lang_form.setContentsMargins(0, 0, 0, 0)
-        self._lang = QComboBox()
-        self._lang.addItems(["ja（日語）", "zh（中文）", "en（英語）"])
-        lang_form.addRow("語言：", self._lang)
-        layout.addWidget(self._lang_widget)
-
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
@@ -520,7 +764,6 @@ class NewProjectDialog(QDialog):
         self._yt_widget.setVisible(id == 0)
         self._video_widget.setVisible(id == 1)
         self._srt_widget.setVisible(id == 2)
-        self._lang_widget.setVisible(id != 2)
         self.adjustSize()
 
     def _browse_video(self):
@@ -552,10 +795,6 @@ class NewProjectDialog(QDialog):
     def srt_path(self) -> str:
         return self._srt_path_edit.text()
 
-    @property
-    def language(self) -> str:
-        return self._lang.currentText().split("（")[0]
-
 
 # ── Prompt editor dialog ─────────────────────────────────────────────────────
 
@@ -575,7 +814,7 @@ class PromptEditorDialog(QDialog):
         self._editor.setPlainText(current_text)
         layout.addWidget(self._editor)
 
-        lbl = QLabel("（此 Prompt 儲存於專案中，不影響其他專案）")
+        lbl = QLabel("（客製指示，附加於內建規則之後；留空則使用預設規則；儲存於專案中，不影響其他專案）")
         lbl.setStyleSheet("color: #888; font-size: 10px;")
         layout.addWidget(lbl)
 
@@ -670,17 +909,20 @@ class BatchWorker(QThread):
 
     def __init__(self, items: list[dict], src_lang: str, out_lang: str,
                  do_translate: bool, do_proofread: bool,
-                 copy_dest: str, prompts: dict, audio_only: bool = False):
+                 copy_dest: str, prompts: dict, audio_only: bool = False,
+                 whisper_model: str = "large-v3", hotwords: str = ""):
         super().__init__()
-        self._items        = items
-        self._src_lang     = src_lang
-        self._out_lang     = out_lang
-        self._do_translate = do_translate
-        self._do_proofread = do_proofread
-        self._copy_dest    = copy_dest
-        self._prompts      = prompts
-        self._audio_only   = audio_only
-        self._cancelled    = False
+        self._items          = items
+        self._src_lang       = src_lang
+        self._out_lang       = out_lang
+        self._do_translate   = do_translate
+        self._do_proofread   = do_proofread
+        self._copy_dest      = copy_dest
+        self._prompts        = prompts
+        self._audio_only     = audio_only
+        self._whisper_model  = whisper_model
+        self._hotwords       = hotwords
+        self._cancelled      = False
 
     def cancel(self):
         self._cancelled = True
@@ -792,8 +1034,8 @@ class BatchWorker(QThread):
         return str(srt_path)
 
     def _transcribe(self, audio_path: str) -> list[dict]:
-        self.item_log.emit(f"🎙 語音辨識：{Path(audio_path).name}")
-        return _run_transcribe(audio_path, self._src_lang, "large-v3", self.item_log.emit)
+        self.item_log.emit(f"🎙 語音辨識：{Path(audio_path).name}（{self._whisper_model}）")
+        return _run_transcribe(audio_path, self._src_lang, self._whisper_model, self.item_log.emit, self._hotwords)
 
     def _run_claude(self, cmd: list[str]) -> int:
         proc = subprocess.Popen(
@@ -846,20 +1088,47 @@ class BatchWorker(QThread):
     def _proofread(self, entries: list[dict], proj_dir: Path) -> list[dict]:
         has_trans = any(e.get("translation", "").strip() for e in entries)
         field = "translation" if has_trans else "original"
-        tmp_txt  = _write_temp_txt_for_proofread(entries, field=field)
-        tmp_json = tempfile.mktemp(suffix=".json")
-        cmd = ["claude", "--allowedTools", "Read,Write,Bash",
-               "--output-format", "stream-json", "--verbose",
-               "-p", f'/proofread-subtitle "{tmp_txt}" "{tmp_json}"']
-        rc = self._run_claude(cmd)
-        Path(tmp_txt).unlink(missing_ok=True)
-        if rc != 0 or not Path(tmp_json).exists():
-            self.item_log.emit(f"[警告] 校對失敗 (rc={rc})")
-            return entries
-        report = json.loads(Path(tmp_json).read_text(encoding="utf-8"))
-        Path(tmp_json).unlink(missing_ok=True)
+
+        # Phase 1: scan full text → correction table
+        full_txt = _write_temp_txt_for_proofread(entries, field=field)
+        corrections_json = tempfile.mktemp(suffix=".corrections.json")
+        self.item_log.emit("  🔍 第一階段：掃描全文建立糾正表...")
+        cmd1 = ["claude", "--allowedTools", "Read,Write,Bash",
+                "--output-format", "stream-json", "--verbose",
+                "-p", f'/proofread-subtitle-scan "{full_txt}" "{corrections_json}"']
+        rc1 = self._run_claude(cmd1)
+        Path(full_txt).unlink(missing_ok=True)
+        if rc1 != 0:
+            self.item_log.emit(f"[警告] 掃描失敗 (rc={rc1})，繼續用空糾正表")
+
+        # Phase 2: chunk proofread (10 entries per session)
+        chunks = [entries[i:i + 10] for i in range(0, len(entries), 10)]
+        self.item_log.emit(f"  ✏️ 第二階段：{len(chunks)} 批校對（每批10筆）...")
+        all_issues: list = []
+
+        for k, chunk in enumerate(chunks, start=1):
+            if self._cancelled:
+                break
+            self.item_log.emit(f"    批次 {k}/{len(chunks)}...")
+            chunk_txt = _write_temp_txt_for_proofread(chunk, field=field)
+            chunk_json = tempfile.mktemp(suffix=".chunk.json")
+            cmd2 = ["claude", "--allowedTools", "Read,Write,Bash",
+                    "--output-format", "stream-json", "--verbose",
+                    "-p", f'/proofread-subtitle "{chunk_txt}" "{corrections_json}" "{chunk_json}"']
+            rc2 = self._run_claude(cmd2)
+            Path(chunk_txt).unlink(missing_ok=True)
+            if rc2 == 0 and Path(chunk_json).exists():
+                try:
+                    data = json.loads(Path(chunk_json).read_text(encoding="utf-8"))
+                    all_issues.extend(data.get("issues", []))
+                except Exception:
+                    pass
+                Path(chunk_json).unlink(missing_ok=True)
+
+        Path(corrections_json).unlink(missing_ok=True)
+
         by_idx: dict[int, list] = {}
-        for issue in report.get("issues", []):
+        for issue in all_issues:
             idx = issue.get("index")
             if idx is not None:
                 by_idx.setdefault(idx, []).append(issue)
@@ -1038,6 +1307,28 @@ class BatchProcessDialog(QDialog):
         dl_layout.addWidget(rb_vid); dl_layout.addWidget(rb_aud); dl_layout.addStretch()
         layout.addWidget(dl_box)
 
+        # ── Whisper quality ───────────────────────────────────────────────────
+        wq_box = QFrame(); wq_box.setStyleSheet(_BOX_SS)
+        wq_layout = QHBoxLayout(wq_box)
+        wq_layout.addWidget(QLabel("語音辨識品質："))
+        self._whisper_grp = QButtonGroup(self)
+        rb_hi = QRadioButton("高（large-v3，較慢）")
+        rb_lo = QRadioButton("低（medium，較快）")
+        self._whisper_grp.addButton(rb_hi, 0)
+        self._whisper_grp.addButton(rb_lo, 1)
+        rb_hi.setChecked(True)
+        wq_layout.addWidget(rb_hi); wq_layout.addWidget(rb_lo); wq_layout.addStretch()
+        layout.addWidget(wq_box)
+
+        # ── Hotwords ──────────────────────────────────────────────────────────
+        hw_box = QFrame(); hw_box.setStyleSheet(_BOX_SS)
+        hw_form = QFormLayout(hw_box)
+        hw_form.setContentsMargins(8, 6, 8, 6)
+        self._hotwords_edit = QLineEdit()
+        self._hotwords_edit.setPlaceholderText("以空格分隔，例：田中 鈴木 東京大學")
+        hw_form.addRow("關鍵詞提示：", self._hotwords_edit)
+        layout.addWidget(hw_box)
+
         # ── Language ──────────────────────────────────────────────────────────
         lang_box = QFrame(); lang_box.setStyleSheet(_BOX_SS)
         lang_vbox = QVBoxLayout(lang_box)
@@ -1157,6 +1448,14 @@ class BatchProcessDialog(QDialog):
         return self._dl_grp.checkedId() == 1
 
     @property
+    def whisper_model(self) -> str:
+        return "large-v3" if self._whisper_grp.checkedId() == 0 else "medium"
+
+    @property
+    def hotwords(self) -> str:
+        return self._hotwords_edit.text().strip()
+
+    @property
     def items(self) -> list[dict]:
         if self.mode == "youtube":
             return [{"type": "youtube", "path": u.strip(), "name": u.strip()}
@@ -1256,6 +1555,7 @@ class MainWindow(QMainWindow):
         self._video_path: str = ""
         self._src_lang: str = "ja"
         self._out_lang: str = "zh"
+        self._whisper_model: str = "large-v3"
 
         self._build_toolbar()
         self._build_central()
@@ -1280,6 +1580,7 @@ class MainWindow(QMainWindow):
 
         act(tb, "📁 建立新專案", self._on_new_project, "從 YouTube、本地影片或字幕檔建立新專案")
         act(tb, "📂 開啟專案", self._on_open_project, "開啟已儲存的 .sproj 專案")
+        act(tb, "🎙 語音辨識", self._on_transcribe, "開啟語音辨識面板（選擇語言、品質、關鍵詞）")
         act(tb, "⚡ 批次處理", self._on_batch, "批次下載/轉錄/翻譯/校對多個影片")
         act(tb, "📋 頻道影片列表", self._on_channel_list, "輸入頻道網址，列出所有影片 URL")
         tb.addSeparator()
@@ -1468,6 +1769,7 @@ class MainWindow(QMainWindow):
             copy_dest=dlg.copy_dest,
             prompts=dlg._prompts,
             audio_only=dlg.audio_only,
+            whisper_model=dlg.whisper_model,
         )
         worker.progress.connect(progress_dlg.set_progress)
         worker.item_start.connect(progress_dlg.set_item)
@@ -1501,10 +1803,10 @@ class MainWindow(QMainWindow):
             if not dlg.url:
                 QMessageBox.warning(self, "錯誤", "請輸入 YouTube URL")
                 return
-            self._log(f"▶ YouTube 下載：{dlg.url}  語言：{dlg.language}")
+            self._log(f"▶ YouTube 下載：{dlg.url}")
             self._set_busy(True)
-            worker = DownloadTranscribeWorker(dlg.url, language=dlg.language)
-            worker.finished.connect(self._on_yt_done)
+            worker = DownloadWorker(dlg.url)
+            worker.finished.connect(self._on_yt_download_done)
             worker.log.connect(self._log)
             worker.error.connect(lambda e: (self._set_busy(False), self._log(f"[錯誤] {e}")))
             self._worker = worker
@@ -1518,10 +1820,9 @@ class MainWindow(QMainWindow):
             self._video_path = dlg.video_path
             self._source_info = dlg.video_path
             self._update_project_info()
-            self._log(f"📂 開啟影片：{dlg.video_path}  語言：{dlg.language}")
-            self._set_busy(True)
-            worker = TranscribeWorker(dlg.video_path, language=dlg.language)
-            self._attach_and_start(worker, self._on_transcribe_done)
+            self._save_project_to(self._project_dir / "project.sproj", [])
+            self._log(f"📂 影片已載入：{Path(dlg.video_path).name}（請按「語音辨識」開始轉錄）")
+            self.statusBar().showMessage("請按語音辨識")
 
         else:  # srt
             if not dlg.srt_path:
@@ -1631,35 +1932,25 @@ class MainWindow(QMainWindow):
             return
         self._collect_from_ui()
 
-        # Per-entry: use translation if available, else original
-        # _entries_to_srt with field="translation" already falls back to original per entry
         has_any_translation = any(e.get("translation", "").strip() for e in self._entries)
         field = "translation" if has_any_translation else "original"
         src_label = "翻譯" if has_any_translation else "原始"
 
         self._apply_project_prompt("proofread")
-        tmp_txt = _write_temp_txt_for_proofread(self._entries, field=field)
-        tmp_json = tempfile.mktemp(suffix=".json")
-        cmd = [
-            "claude", "--allowedTools", "Read,Write,Bash", "--output-format", "stream-json", "--verbose",
-            "-p", f'/proofread-subtitle "{tmp_txt}" "{tmp_json}"',
-        ]
-        self._write_claude_cmd("proofread", cmd, tmp_txt)
-        self._log(f"✏️ 開始校對{src_label}文字...")
+        self._log(f"✏️ 開始校對{src_label}文字（兩階段）...")
         self._set_busy(True)
-        worker = ClaudeWorker(cmd)
-        worker.finished.connect(lambda rc: self._on_proofread_done(rc, tmp_txt, tmp_json))
+        worker = ProofreadWorker(self._entries, field)
+        worker.finished.connect(self._on_proofread_done)
         worker.log.connect(self._log)
         self._worker = worker
         worker.start()
 
-    def _on_proofread_done(self, rc: int, tmp_txt: str, tmp_json: str):
+    def _on_proofread_done(self, rc: int, tmp_json: str):
         self._set_busy(False)
-        Path(tmp_txt).unlink(missing_ok=True)
         if rc != 0:
             self._log(f"[錯誤] 校對失敗 (rc={rc})")
             return
-        if not Path(tmp_json).exists():
+        if not tmp_json or not Path(tmp_json).exists():
             self._log("[錯誤] 校對報告不存在")
             return
         try:
